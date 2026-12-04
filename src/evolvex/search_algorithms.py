@@ -141,14 +141,16 @@ def get_position_to_AA_map_from_full_residue_IDs_list(full_residue_IDs_list):
         for full_residue_ID in full_residue_IDs_list
     }
 
-def get_current_proposal_penalty_fraction_from_position_to_AA_map(position_to_AA_map):
+def get_current_proposal_penalty_fraction_from_position_to_AA_map(
+    position_to_AA_map, penalty_aa=proposal_penalty_AA
+):
     n_penalized_positions = sum(
-        current_AA in proposal_penalty_AA
+        current_AA in penalty_aa
         for current_AA in position_to_AA_map.values()
     )
     return n_penalized_positions / len(position_to_AA_map)
 
-def get_state_dependent_proposal_weights(current_penalty_fraction):
+def get_state_dependent_proposal_weights(current_penalty_fraction, penalty_aa=proposal_penalty_AA):
     proposal_weights = list(paratope_AA_weights)
     penalty_weight_scale = 1.0
     if current_penalty_fraction > 0.15:
@@ -158,35 +160,43 @@ def get_state_dependent_proposal_weights(current_penalty_fraction):
     if current_penalty_fraction > 0.40:
         penalty_weight_scale = 0.3
 
-    aa_to_weight_idx_map = {aa:i for i, aa in enumerate(paratope_AA)}
+    aa_to_weight_idx_map = {aa: i for i, aa in enumerate(paratope_AA)}
     penalty_idxs = [
         aa_to_weight_idx_map[aa]
-        for aa in proposal_penalty_AA
+        for aa in penalty_aa
+        if aa in aa_to_weight_idx_map
     ]
     non_penalty_idxs = [
         idx
         for idx, aa in enumerate(paratope_AA)
-        if aa not in proposal_penalty_AA
+        if aa not in penalty_aa
     ]
     for idx in penalty_idxs:
         proposal_weights[idx] *= penalty_weight_scale
 
     weight_deficit = sum(paratope_AA_weights) - sum(proposal_weights)
-    if weight_deficit > 0:
+    if weight_deficit > 0 and non_penalty_idxs:
         non_penalty_weight_sum = sum(proposal_weights[idx] for idx in non_penalty_idxs)
-        for idx in non_penalty_idxs:
-            proposal_weights[idx] += weight_deficit * (proposal_weights[idx] / non_penalty_weight_sum)
+        if non_penalty_weight_sum > 0:
+            for idx in non_penalty_idxs:
+                proposal_weights[idx] += weight_deficit * (proposal_weights[idx] / non_penalty_weight_sum)
 
     return proposal_weights
 
-def get_random_mut_name(full_residue_IDs_list, allowed_AA_mutations_per_position_map):
+def get_random_mut_name(
+    full_residue_IDs_list, allowed_AA_mutations_per_position_map, penalty_aa=proposal_penalty_AA
+):
     random_residue_ID = random.choice(full_residue_IDs_list)
     wildtype_AA, residue_ID, position = random_residue_ID[0], random_residue_ID[1:], random_residue_ID[2:]
 
     allowed_mutations = allowed_AA_mutations_per_position_map[position]
     position_to_AA_map = get_position_to_AA_map_from_full_residue_IDs_list(full_residue_IDs_list)
-    current_penalty_fraction = get_current_proposal_penalty_fraction_from_position_to_AA_map(position_to_AA_map)
-    proposal_weights = get_state_dependent_proposal_weights(current_penalty_fraction)
+    current_penalty_fraction = get_current_proposal_penalty_fraction_from_position_to_AA_map(
+        position_to_AA_map, penalty_aa=penalty_aa
+    )
+    proposal_weights = get_state_dependent_proposal_weights(
+        current_penalty_fraction, penalty_aa=penalty_aa
+    )
     if len(allowed_mutations) == 1:
         # Can't index a set, and there is only one mutation, so this works
         for mutant_AA in allowed_mutations:
@@ -227,6 +237,9 @@ def get_rewarded_objective_delta(
     current_mutation_fraction_from_original,
     proposed_mutation_fraction_from_original,
     n_mutable_positions,
+    *,
+    stability_weight=0.25,
+    mutation_count_weight=0.5,
 ):
     """Combine binding, stability, and mutation-count pressure into one delta.
 
@@ -242,9 +255,6 @@ def get_rewarded_objective_delta(
     can be tiny when many positions are mutable; rescaling by the mutable
     position count makes one recovered mutation carry a consistent reward.
     """
-    stability_weight = 0.25
-    mutation_count_weight = 0.5
-
     mutation_count_delta = (
         proposed_mutation_fraction_from_original
         - current_mutation_fraction_from_original
@@ -405,16 +415,16 @@ def keep_mutant_decision(
     filters_are_active = nth_iteration > structural_filter_warmup_iterations
     
     # Relative step filters: compare proposed mutant to current parent.
-    max_step_stability_worsening = 3.0
-    max_step_intraclash_worsening = 3.0
-    
+    max_step_stability_worsening = float(getattr(GLOBALS, "max_step_stability_worsening", 3.0))
+    max_step_intraclash_worsening = float(getattr(GLOBALS, "max_step_intraclash_worsening", 3.0))
+
     # Absolute stability drift filter: compare proposed mutant to original WT.
     # This prevents slow upward drift in antibody stability dG over many small steps.
-    max_stability_drift_multiplier = 1.3
-    max_stability_drift_absolute = 10.0
-    mutation_fraction_soft_cap = 0.25
-    mutation_fraction_hard_cap = 0.5
-    
+    max_stability_drift_multiplier = float(getattr(GLOBALS, "max_stability_drift_multiplier", 1.3))
+    max_stability_drift_absolute = float(getattr(GLOBALS, "max_stability_drift_absolute", 10.0))
+    mutation_fraction_soft_cap = float(getattr(GLOBALS, "mutation_fraction_soft_cap", 0.25))
+    mutation_fraction_hard_cap = float(getattr(GLOBALS, "mutation_fraction_hard_cap", 0.5))
+
     # Use the more permissive of relative and absolute caps so very stable binders
     # (low original dG) are not over-constrained by a tiny relative allowance.
     max_allowed_antibody_stability_dG = max(
@@ -442,6 +452,8 @@ def keep_mutant_decision(
         current_mutation_fraction_from_original,
         proposed_mutation_fraction_from_original,
         len(full_residue_IDs_list),
+        stability_weight=float(getattr(GLOBALS, "stability_weight", 0.25)),
+        mutation_count_weight=float(getattr(GLOBALS, "mutation_count_weight", 0.5)),
     )
 
     if not filters_are_active:
@@ -573,7 +585,15 @@ def make_MC_steps(model, n_MC_steps, nth_loop, iteration_fraction, model_PDB_fil
         generated_models_info['nth_iteration'].append(nth_iteration)
 
         full_residue_IDs_list = model.full_residue_IDs_list
-        mut_name = get_random_mut_name(full_residue_IDs_list, allowed_AA_mutations_per_position_map)
+        raw_damped = getattr(GLOBALS, "damped_residues", None)
+        penalty_aa = (
+            {c for c in str(raw_damped).upper() if c.isalpha()}
+            if raw_damped is not None
+            else proposal_penalty_AA
+        )
+        mut_name = get_random_mut_name(
+            full_residue_IDs_list, allowed_AA_mutations_per_position_map, penalty_aa=penalty_aa
+        )
 
         # Create the mutant with BuildModel, which will be called "model_1"
         model_dir = model.model_dir
